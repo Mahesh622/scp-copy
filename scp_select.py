@@ -9,6 +9,7 @@ typing long scp paths by hand.
 import argparse
 import curses
 import os
+import posixpath
 import sys
 import json
 import re
@@ -16,6 +17,7 @@ import stat
 import shutil
 import tempfile
 import time
+import unicodedata
 from dataclasses import dataclass, asdict, field, replace
 from pathlib import Path
 from typing import List, Optional
@@ -634,68 +636,127 @@ def safe_addstr(win, y, x, s, attr=0):
         pass
 
 
+def _read_paste(stdscr):
+    """Read a bracketed paste after its initial Escape, or return None for Esc."""
+    stdscr.timeout(40)
+    try:
+        for expected in "[200~":
+            ch = stdscr.get_wch()
+            if ch != expected:
+                if isinstance(ch, str):
+                    curses.unget_wch(ch)
+                else:
+                    curses.ungetch(ch)
+                return None
+    except curses.error:
+        return None
+    finally:
+        stdscr.timeout(-1)
+
+    end = list("\x1b[201~")
+    chars = []
+    while True:
+        ch = stdscr.get_wch()
+        if isinstance(ch, str):
+            chars.append(ch)
+            if ch == "~" and chars[-len(end):] == end:
+                lines = "".join(chars[:-len(end)]).splitlines()
+                first_line = lines[0] if lines else ""
+                return [char for char in first_line if unicodedata.category(char) != "Cc"]
+
+
+def _input_view(text, cursor, width):
+    """Keep the cursor visible when the text is wider than the terminal."""
+    positions = [0]
+    for char in text:
+        cells = 0 if unicodedata.combining(char) else (
+            2 if unicodedata.east_asian_width(char) in ("F", "W") else 1
+        )
+        positions.append(positions[-1] + cells)
+    start = 0
+    while positions[cursor] - positions[start] >= width and start < cursor:
+        start += 1
+    end = start
+    while end < len(text) and positions[end + 1] - positions[start] <= width:
+        end += 1
+    return text[start:end], positions[cursor] - positions[start]
+
+
 def text_input(stdscr, prompt, initial="", hidden=False, suggest_fn=None):
     buf = list(initial)
     cur = len(buf)
     matches: List[str] = []
     match_idx = 0
+    last_query = None
+    suggestion_error = None
     try:
         curses.curs_set(1)
     except curses.error:
         pass
+    sys.stdout.write("\x1b[?2004h")
+    sys.stdout.flush()
     try:
         while True:
             stdscr.erase()
             h, w = stdscr.getmaxyx()
             safe_addstr(stdscr, 0, 0, prompt[: w - 1], cp(4) | curses.A_BOLD)
             disp = ("*" * len(buf)) if hidden else "".join(buf)
-            line = disp + " " * max(1, w - 1 - len(disp))
-            safe_addstr(stdscr, 1, 0, line[: w - 1], cp(2))
+            line, cursor_x = _input_view(disp, cur, max(1, w - 1))
+            safe_addstr(stdscr, 1, 0, line, cp(2))
+            hint = "Paste  Ctrl+U:clear  Enter:OK  Esc:cancel"
             if suggest_fn and not hidden:
-                try:
-                    matches = suggest_fn(disp)
-                except Exception as e:
-                    matches = []
-                    safe_addstr(stdscr, 3, 0, f"(suggestions unavailable: {str(e)[: w - 40]})", cp(5))
-                else:
-                    if match_idx >= len(matches):
-                        match_idx = 0
-                    if matches:
-                        max_show = max(1, h - 5)
-                        for i, m in enumerate(matches[:max_show]):
-                            attr = (cp(3) | curses.A_BOLD) if i == match_idx else 0
-                            marker = ">" if i == match_idx else " "
-                            safe_addstr(stdscr, 3 + i, 0, (marker + " " + m)[: w - 1], attr)
-                        more = len(matches) - max_show
-                        if more > 0:
-                            safe_addstr(stdscr, 3 + max_show, 0, f"  ...+{more} more", cp(4))
-                        hint = "Tab=complete  Up/Dn=pick  Enter=OK  Esc=cancel"
-                    else:
-                        hint = "(no matches)  Enter=OK  Esc=cancel"
-            else:
-                hint = "Enter=OK   Esc=Cancel"
+                if disp != last_query:
+                    last_query = disp
+                    try:
+                        matches = suggest_fn(disp)
+                        suggestion_error = None
+                    except Exception as e:
+                        matches = []
+                        suggestion_error = str(e)
+                    match_idx = 0
+                if suggestion_error is not None:
+                    safe_addstr(stdscr, 3, 0, f"(suggestions unavailable: {suggestion_error})", cp(5))
+                elif matches:
+                    max_show = max(1, h - 5)
+                    start = max(0, match_idx - max_show + 1)
+                    for i, m in enumerate(matches[start:start + max_show], start):
+                        attr = (cp(3) | curses.A_BOLD) if i == match_idx else 0
+                        marker = ">" if i == match_idx else " "
+                        safe_addstr(stdscr, 3 + i - start, 0, marker + " " + m, attr)
+                    more = len(matches) - start - max_show
+                    if more > 0:
+                        safe_addstr(stdscr, 3 + max_show, 0, f"  ...+{more} more", cp(4))
+                    hint = "Paste  Ctrl+U:clear  Enter:OK  Esc:cancel  Tab:complete  Up/Dn:pick"
             safe_addstr(stdscr, h - 1, 0, hint[: w - 1], cp(7) | curses.A_BOLD)
             try:
-                stdscr.move(1, min(cur, w - 2))
+                stdscr.move(1, cursor_x)
             except curses.error:
                 pass
             stdscr.refresh()
-            ch = stdscr.getch()
-            if ch in (10, curses.KEY_ENTER):
+            ch = stdscr.get_wch()
+            if ch in ("\n", "\r", curses.KEY_ENTER):
                 return "".join(buf)
-            if ch == 27:
-                return None
-            if ch in (curses.KEY_BACKSPACE, 127, 8):
+            if ch == "\x1b":
+                pasted = _read_paste(stdscr)
+                if pasted is None:
+                    return None
+                buf[cur:cur] = pasted
+                cur += len(pasted)
+            elif ch in (curses.KEY_BACKSPACE, "\x7f", "\b"):
                 if cur > 0:
                     cur -= 1
                     buf.pop(cur)
-                match_idx = 0
-            elif ch == 9:  # Tab - accept highlighted suggestion
+            elif ch == curses.KEY_DC:
+                if cur < len(buf):
+                    buf.pop(cur)
+            elif ch == "\x15":  # Ctrl-U
+                buf.clear()
+                cur = 0
+            elif ch == "\t":
                 if matches:
                     buf = list(matches[match_idx])
                     cur = len(buf)
                 match_idx = 0
-                continue
             elif ch == curses.KEY_UP:
                 if matches:
                     match_idx = (match_idx - 1) % len(matches)
@@ -712,11 +773,12 @@ def text_input(stdscr, prompt, initial="", hidden=False, suggest_fn=None):
                 cur = 0
             elif ch == curses.KEY_END:
                 cur = len(buf)
-            elif 32 <= ch <= 126:
-                buf.insert(cur, chr(ch))
+            elif isinstance(ch, str) and unicodedata.category(ch) != "Cc":
+                buf.insert(cur, ch)
                 cur += 1
-                match_idx = 0
     finally:
+        sys.stdout.write("\x1b[?2004l")
+        sys.stdout.flush()
         try:
             curses.curs_set(0)
         except curses.error:
@@ -780,6 +842,7 @@ def help_overlay(stdscr):
         "Up/Down  k/j    move cursor",
         "Enter / Right   open dir  (or toggle a file)",
         "Left            go up one directory",
+        "g               edit or paste the active pane's path",
         "Space           toggle selection",
         "a               select all in current pane",
         "c               clear selections in current pane",
@@ -1180,6 +1243,55 @@ def _focus_path(pane, path):
             return
 
 
+def _edit_pane_path(stdscr, pane):
+    is_local = pane.kind == "local"
+    suggest = local_suggest if is_local else remote_suggest(pane.remote)
+    remote_home = None
+
+    def resolve(value):
+        nonlocal remote_home
+        if is_local:
+            return os.path.join(pane.path, os.path.expanduser(value))
+        if value.startswith("/"):
+            return value
+        if value == "~" or value.startswith("~/"):
+            if remote_home is None:
+                remote_home = pane.remote.sftp.normalize(".")
+            return remote_home if value == "~" else posix_join(remote_home, value[2:])
+        return posix_join(pane.path, value)
+
+    value = text_input(
+        stdscr, f"Go to {pane.kind.upper()} path", pane.path,
+        suggest_fn=lambda text: suggest(resolve(text)),
+    )
+    if value is None:
+        return "Path edit cancelled."
+    if not value:
+        return "Enter a path to go to."
+
+    try:
+        if is_local:
+            path = os.path.abspath(resolve(value))
+            exists, is_dir = os.path.lexists, os.path.isdir
+        else:
+            path = posixpath.normpath(resolve(value))
+            exists, is_dir = pane.remote.exists, pane.remote.is_dir
+        directory = is_dir(path)
+        if not directory and not exists(path):
+            return f"Path unavailable: {value}"
+    except (OSError, paramiko.SSHException) as ex:
+        return f"Path unavailable: {ex}"
+
+    pane.path = path if directory else posix_dirname(path)
+    pane.cursor = 0
+    pane.scroll = 0
+    pane.filter = ""
+    pane.load()
+    if not directory:
+        _focus_path(pane, path)
+    return f"{pane.kind.upper()} path: {path}"
+
+
 def _rename_current_item(stdscr, pane, remote):
     e = pane.current()
     if not e or e.name == "..":
@@ -1209,7 +1321,7 @@ def browser_screen(stdscr, project, remote):
     panes = {"local": local_pane, "remote": remote_pane}
     active = "local"
     status = "Connected.  Press ? for help."
-    default_help = " Tab:switch Space:sel p:push l:pull /:fuzzy s:sort r:refresh d:del m:mkdir R:rename ?:help b:back q:quit"
+    default_help = " Tab:switch g:path Space:sel p:push l:pull /:fuzzy s:sort r:refresh d:del m:mkdir R:rename ?:help b:back q:quit"
 
     def draw_browser(help_text=None):
         stdscr.erase()
@@ -1277,6 +1389,8 @@ def browser_screen(stdscr, project, remote):
                 pane.load()
         elif ch == ord(' '):
             pane.toggle()
+        elif ch == ord('g'):
+            status = _edit_pane_path(stdscr, pane)
         elif ch == ord('a'):
             for e in pane.view:
                 if e.name != "..":
