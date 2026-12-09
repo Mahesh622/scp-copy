@@ -30,7 +30,7 @@ import paramiko
 CONFIG_DIR = Path.home() / ".config" / "scp-select"
 CONFIG_FILE = CONFIG_DIR / "projects.json"
 KNOWN_HOSTS_FILE = CONFIG_DIR / "known_hosts"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 CONFIG_WARNING = ""
 
 _COLORS = False

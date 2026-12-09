@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.1
+
+- Test release for the startup update prompt and its changelog link. Version 1.2.0 offers this update when opened in a terminal.
+
 ## 1.2.0
 
 - When you open `scp-select`, it offers to install a newer version and links to this changelog.
