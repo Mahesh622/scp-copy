@@ -247,6 +247,15 @@ def test_fuzzy_score_and_pane_sorting(tmp_path):
     assert S.fuzzy_score("cfg", "project_config.yml") is not None
     assert S.fuzzy_score("xyz", "config.yml") is None
 
+    remote = FakeRemote({"temp": {"GSI-49": {}, "gsi-49": {}, "gsi-49b": {}}})
+    pane = S.Pane("remote", "/temp", remote=remote)
+    assert [e.name for e in pane.view] == ["..", "GSI-49", "gsi-49", "gsi-49b"]
+    pane.filter = "gsi-49"
+    for mode in ("name", "type", "size", "modified"):
+        pane.sort_mode = mode
+        pane.apply_filter()
+        assert [e.name for e in pane.view] == ["GSI-49", "gsi-49", "gsi-49b"]
+
     root = tmp_path / "sorting"
     root.mkdir()
     (root / "dir").mkdir()

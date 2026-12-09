@@ -1087,7 +1087,8 @@ class Pane:
             score = fuzzy_score(self.filter, entry.name)
             if score is not None:
                 ranked.append((score, self._sort_key(entry), entry))
-        self.view = dotdot + [entry for _, _, entry in sorted(ranked)]
+        ranked.sort(key=lambda match: (match[0], match[1]))
+        self.view = dotdot + [entry for _, _, entry in ranked]
         if self.cursor >= len(self.view):
             self.cursor = max(0, len(self.view) - 1)
 
