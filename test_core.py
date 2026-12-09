@@ -4,7 +4,9 @@ import os
 import sys
 import tempfile
 import shutil
+from io import BytesIO
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -358,6 +360,24 @@ def test_remote_rename_and_selected_path_update():
     assert pane.selected == {"/srv/final.txt", "/srv/keep.txt"}
     print("ok  remote rename + selected path update")
 
+
+def test_pane_select_all_and_clear_ignores_parent_and_filter():
+    pane = S.Pane.__new__(S.Pane)
+    pane.entries = [
+        S.Entry(name="..", is_dir=True, size=0, path="/parent"),
+        S.Entry(name="visible.txt", is_dir=False, size=1, path="/project/visible.txt"),
+        S.Entry(name="hidden.txt", is_dir=False, size=1, path="/project/hidden.txt"),
+    ]
+    pane.view = [pane.entries[1]]  # A fuzzy filter only exposes one entry.
+    pane.selected = {"/another/already-selected.txt"}
+    pane.select_all()
+    assert pane.selected == {
+        "/another/already-selected.txt", "/project/visible.txt", "/project/hidden.txt",
+    }
+    pane.clear_selection()
+    assert pane.selected == set()
+    print("ok  pane select all + clear selection")
+
 def test_config_recovery_and_validation(tmp_path):
     cfg_dir = tmp_path / "secure-config"
     S.CONFIG_DIR = cfg_dir
@@ -422,7 +442,6 @@ def test_transfer_results_conflicts_and_cleanup(tmp_path):
     print("ok  transfer results, conflicts + partial cleanup")
 
 
-
 def test_do_transfer_propagates_result():
     original_plan_push = S.plan_push
     original_plan_pull = S.plan_pull
@@ -435,11 +454,7 @@ def test_do_transfer_propagates_result():
         S.plan_push = lambda paths, base, remote: ([("local", "/remote/file", 1)], [])
         S.plan_pull = lambda paths, base, remote: ([("/remote/file", "local", 1)], [])
         S.transfer_conflicts = lambda direction, remote, files: []
-
-        def fail_confirm(stdscr, prompt):
-            raise AssertionError("transfer confirmation should not be shown")
-
-        S.confirm_dialog = fail_confirm
+        S.confirm_dialog = lambda stdscr, prompt: True
         S.run_transfer = lambda stdscr, title, total, count, work: type(
             "CompletedTransfer", (), {"result": work(object())}
         )()
@@ -448,10 +463,10 @@ def test_do_transfer_propagates_result():
 
         for direction in ("push", "pull"):
             local = type("Pane", (), {"selected": {"local"}, "path": "/local"})()
-            remote_pane = type("Pane", (), {"selected": {"/remote/file"}, "path": "/remote"})()
+            remote = type("Pane", (), {"selected": {"/remote/file"}, "path": "/remote"})()
             project = type("Project", (), {"host": "example.com"})()
-            status = S._do_transfer(None, project, object(), local, remote_pane, direction)
-            source = local if direction == "push" else remote_pane
+            status = S._do_transfer(None, project, object(), local, remote, direction)
+            source = local if direction == "push" else remote
             assert status == "Done: 1 file(s) transferred."
             assert source.selected == set()
     finally:
@@ -464,15 +479,55 @@ def test_do_transfer_propagates_result():
         S.do_pull = original_do_pull
     print("ok  transfer callback propagates result")
 
+
+def test_selected_items_screen_deselects_any_path():
+    class Screen:
+        def __init__(self, keys):
+            self.keys = iter(keys)
+            self.lines = []
+
+        def getmaxyx(self):
+            return 12, 80
+
+        def erase(self):
+            pass
+
+        def addstr(self, y, x, text, attr=0):
+            self.lines.append(text)
+
+        def refresh(self):
+            pass
+
+        def getch(self):
+            return next(self.keys)
+
+    pane = type("Pane", (), {
+        "kind": "local",
+        "selected": {"/project/a.txt", "/project/sub/b.txt", "/project/z.txt"},
+    })()
+    screen = Screen([S.curses.KEY_DOWN, ord(' '), ord('v')])
+    S.selected_items_screen(screen, pane)
+    assert pane.selected == {"/project/a.txt", "/project/z.txt"}
+    assert any("/project/sub/b.txt" in line for line in screen.lines)
+    print("ok  selected-items view lists and deselects paths")
+
+
 def test_cli_and_alias_validation():
     args = S.build_parser().parse_args(["--install", "scp-fast"])
     assert args.install == "scp-fast"
+    quick = S.build_parser().parse_args([
+        "--quick-host", "deploy@example.test", "--quick-port", "2222",
+        "--quick-local-dir", "/tmp", "--quick-remote-dir", "/srv/app",
+    ])
+    assert quick.quick_host == "deploy@example.test" and quick.quick_port == 2222
+    assert quick.quick_local_dir == "/tmp" and quick.quick_remote_dir == "/srv/app"
     assert S.validate_alias("scp-fast") == "scp-fast"
     wrapped = []
     original_wrapper = S.curses.wrapper
     try:
         S.curses.wrapper = lambda entrypoint: wrapped.append(entrypoint)
-        assert S.cli([]) == 0
+        with patch.object(S, "_offer_update", return_value=False):
+            assert S.cli([]) == 0
     finally:
         S.curses.wrapper = original_wrapper
     assert wrapped == [S.main]
@@ -484,6 +539,84 @@ def test_cli_and_alias_validation():
         else:
             raise AssertionError(f"unsafe alias accepted: {invalid}")
     print("ok  CLI parsing + alias validation")
+
+
+def test_remote_start_dir():
+    remote = type("Remote", (), {
+        "sftp": type("SFTP", (), {"normalize": lambda self, path: "/home/deploy"})()
+    })()
+    assert S._remote_start_dir(remote, "") == "/home/deploy"
+    assert S._remote_start_dir(remote, "~") == "/home/deploy"
+    assert S._remote_start_dir(remote, "~/app") == "/home/deploy/app"
+    assert S._remote_start_dir(remote, "logs") == "/home/deploy/logs"
+    assert S._remote_start_dir(remote, "/srv/app") == "/srv/app"
+    print("ok  remote start directory resolution")
+
+
+def test_startup_update(tmp_path):
+    script = tmp_path / "scp_select.py"
+    original = f'#!/usr/bin/env python3\nVERSION = "{S.VERSION}"\n'.encode()
+    script.write_bytes(original)
+    script.chmod(0o755)
+    newer = b'#!/usr/bin/env python3\nVERSION = "999.0.0"\n'
+    with patch.object(S, "__file__", str(script)), patch.object(S, "urlopen") as download:
+        with patch.object(S.sys.stdin, "isatty", return_value=False):
+            assert not S._offer_update(package=False)
+        download.assert_not_called()
+
+        with patch.object(S.sys.stdin, "isatty", return_value=True), \
+                patch.object(S.sys.stdout, "isatty", return_value=True), \
+                patch("builtins.input") as confirm:
+            download.return_value = BytesIO(original)
+            assert not S._offer_update(package=False)
+            confirm.assert_not_called()
+
+            download.side_effect = OSError("offline")
+            assert not S._offer_update(package=False)
+            confirm.assert_not_called()
+            download.side_effect = None
+
+            confirm.return_value = ""
+            download.return_value = BytesIO(newer)
+            assert not S._offer_update(package=False)
+            assert script.read_bytes() == original
+
+            confirm.return_value = "y"
+            download.return_value = BytesIO(newer + b"invalid syntax here\n")
+            assert not S._offer_update(package=False)
+            assert script.read_bytes() == original
+
+            download.return_value = BytesIO(newer)
+            assert S._offer_update(package=False)
+            assert script.read_bytes() == newer
+            assert script.stat().st_mode & 0o777 == 0o755
+
+            with patch.object(S.subprocess, "run") as run:
+                download.return_value = BytesIO(newer)
+                assert S._offer_update(package=True)
+                run.assert_called_once_with([
+                    sys.executable, "-m", "pip", "install", "--upgrade",
+                    f"{S.UPSTREAM}/archive/refs/heads/main.tar.gz",
+                ], check=True)
+
+                (tmp_path / ".git").mkdir()
+                run.reset_mock()
+                download.return_value = BytesIO(newer)
+                assert S._offer_update(package=False)
+                run.assert_called_once_with([
+                    "git", "-C", str(tmp_path), "pull", "--ff-only",
+                ], check=True)
+
+    with patch.object(S, "_offer_update", return_value=True) as offer, \
+            patch.object(S.curses, "wrapper") as launch, \
+            patch.object(S, "load_config", return_value={"projects": []}), \
+            patch.object(S, "CONFIG_WARNING", ""):
+        assert S.cli(["--list"]) == 0
+        offer.assert_not_called()
+        assert S.cli([]) == 0
+        offer.assert_called_once_with(package=True)
+        launch.assert_not_called()
+
 
 def main():
     with tempfile.TemporaryDirectory() as d:
@@ -500,10 +633,14 @@ def main():
         test_do_pull_writes_files(tmp)
         test_rename_helpers(tmp)
         test_remote_rename_and_selected_path_update()
+        test_pane_select_all_and_clear_ignores_parent_and_filter()
         test_config_recovery_and_validation(tmp)
         test_transfer_results_conflicts_and_cleanup(tmp)
         test_do_transfer_propagates_result()
+        test_selected_items_screen_deselects_any_path()
         test_cli_and_alias_validation()
+        test_remote_start_dir()
+        test_startup_update(tmp)
     print("\nALL TESTS PASSED")
 
 

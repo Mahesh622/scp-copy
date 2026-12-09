@@ -11,7 +11,7 @@ scp -P 2222 ./src/main.py ./src/util.py user@myserver:/var/www/app/src/
 ```
 
 you browse both sides, press `Space` to tick the files you want, and hit `p` (push) or
-`l` (pull). Directories transfer recursively, with a live progress bar. You can also rename items directly in either pane.
+`l` (pull). Directories transfer recursively, with a live progress bar. You can also create, delete, and rename items directly in either pane.
 
 ## Requirements
 
@@ -49,6 +49,21 @@ cd scp-copy
 pip install .                          # provides the `scp-select` command
 ```
 
+### Updating
+
+When you open `scp-select` in a terminal, it checks for a newer version on GitHub
+and links to the [changelog](CHANGELOG.md) if an update is available. Enter `y` to
+update, or press Enter to open the app. After an update, run your launch command
+again. Your saved projects and command alias are kept.
+
+Git checkouts update from their configured upstream with `git pull --ff-only`.
+Tarball installs replace `scp_select.py` with the newer version from `main`.
+Python package installs use pip to upgrade from the `main` archive.
+
+The update prompt is available starting in version 1.2.0. When publishing a new
+version, update `VERSION` in `scp_select.py` and the version in `pyproject.toml`,
+and add its changes to the changelog.
+
 ### Changing the command alias
 
 You can pick any name for the command (or change it later) without reinstalling:
@@ -68,6 +83,18 @@ aliases automatically removes the old wrapper.
 ./scp_select.py            # launch the TUI
 ./scp_select.py --list     # print saved projects and exit (non-interactive)
 ```
+
+Other terminal tools can bypass the project picker and open a temporary project
+directly. SSM uses this interface for its selected SSH session:
+
+```bash
+scp-select --quick-host deploy@example.com \
+  --quick-local-dir /home/me/project \
+  --quick-remote-dir /srv/app
+```
+
+The remote directory accepts an absolute path, a path relative to the remote
+account's home, or `~`. An empty value opens the remote home directory.
 
 ### First run
 
@@ -118,8 +145,10 @@ Projects are stored in `~/.config/scp-select/projects.json`.
 | `Up`/`Down` `k`/`j` | Move cursor |
 | `Enter` / `Right`   | Open directory / toggle a file |
 | `Space`             | Toggle selection on current item |
-| `a`                 | Select all in current pane |
+| `M`                 | Toggle multi-select mode; Enter/Space selects items, Right opens folders |
+| `a`                 | Select all items in the current directory (even when filtered) |
 | `c`                 | Clear selections in current pane |
+| `v`                 | View all selected items; deselect with `Space` or `d` |
 | `/`                 | Fuzzy-find entries by name |
 | `s`                 | Cycle sorting: name, type, size, modified |
 | `r`                 | Refresh current pane |

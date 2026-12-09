@@ -15,19 +15,22 @@ import json
 import re
 import stat
 import shutil
+import subprocess
 import tempfile
 import time
 import unicodedata
 from dataclasses import dataclass, asdict, field, replace
+from http.client import HTTPException
 from pathlib import Path
 from typing import List, Optional
+from urllib.request import urlopen
 
 import paramiko
 
 CONFIG_DIR = Path.home() / ".config" / "scp-select"
 CONFIG_FILE = CONFIG_DIR / "projects.json"
 KNOWN_HOSTS_FILE = CONFIG_DIR / "known_hosts"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 CONFIG_WARNING = ""
 
 _COLORS = False
@@ -844,8 +847,10 @@ def help_overlay(stdscr):
         "Left            go up one directory",
         "g               edit or paste the active pane's path",
         "Space           toggle selection",
-        "a               select all in current pane",
+        "M               toggle multi-select mode",
+        "a               select all in current directory",
         "c               clear selections in current pane",
+        "v               view / edit all selected items",
         "/               fuzzy-find entries by name",
         "r               refresh current pane",
         "s               cycle pane sorting",
@@ -1121,6 +1126,17 @@ class Pane:
         else:
             self.selected.add(e.path)
 
+    def select_all(self):
+        """Select every real entry in the current directory, including hidden ones.
+
+        This deliberately uses ``entries`` instead of ``view`` so a fuzzy filter
+        cannot accidentally limit what the Select All command means.
+        """
+        self.selected.update(e.path for e in self.entries if e.name != ".." and e.path)
+
+    def clear_selection(self):
+        self.selected.clear()
+
     def replace_selected(self, old_path, new_path):
         if old_path in self.selected:
             self.selected.discard(old_path)
@@ -1171,6 +1187,51 @@ def draw_pane(stdscr, pane, x, width, height, active, top_y=2):
         safe_addstr(stdscr, top_y + 1, x + width - 14, f"{cnt} selected", cp(3))
 
 
+def selected_items_screen(stdscr, pane):
+    cursor = 0
+    scroll = 0
+    while True:
+        items = sorted(pane.selected)
+        cursor = min(cursor, max(0, len(items) - 1))
+
+        stdscr.erase()
+        h, w = stdscr.getmaxyx()
+        title = f" Selected {pane.kind.upper()} items ({len(items)})"
+        safe_addstr(stdscr, 0, 0, title, cp(1) | curses.A_BOLD)
+        safe_addstr(
+            stdscr, 1, 0,
+            " Up/Down:move  Space/d:deselect  c:clear all  Esc/v/Enter:back",
+            cp(7) | curses.A_BOLD,
+        )
+
+        list_h = max(1, h - 3)
+        if cursor < scroll:
+            scroll = cursor
+        if cursor >= scroll + list_h:
+            scroll = cursor - list_h + 1
+        if not items:
+            safe_addstr(stdscr, 3, 2, "(no selected items)", cp(4))
+        else:
+            for row, path in enumerate(items[scroll:scroll + list_h], start=2):
+                idx = scroll + row - 2
+                marker = ">" if idx == cursor else " "
+                attr = cp(8) | curses.A_BOLD if idx == cursor else cp(3)
+                safe_addstr(stdscr, row, 0, f"{marker} * {path}", attr)
+        stdscr.refresh()
+
+        ch = stdscr.getch()
+        if ch in (27, ord('v'), ord('V'), 10, curses.KEY_ENTER):
+            return
+        if ch in (curses.KEY_UP, ord('k')):
+            cursor = max(0, cursor - 1)
+        elif ch in (curses.KEY_DOWN, ord('j')):
+            cursor = min(len(items) - 1, cursor + 1)
+        elif ch in (ord(' '), ord('d')) and items:
+            pane.selected.discard(items[cursor])
+        elif ch == ord('c'):
+            pane.selected.clear()
+
+
 def _do_transfer(stdscr, project, remote, local_pane, remote_pane, direction):
     if direction == "push":
         src = local_pane
@@ -1194,6 +1255,13 @@ def _do_transfer(stdscr, project, remote, local_pane, remote_pane, direction):
             return do_pull(remote, files, dirs, p)
     if not files and not dirs:
         return "No readable files or directories in the selection."
+    conflicts = transfer_conflicts(direction, remote, files)
+    verb = "Push" if direction == "push" else "Pull"
+    prompt = f"{verb} {len(files)} file(s), {human_size(total)}"
+    if conflicts:
+        prompt += f", overwrite {len(conflicts)}"
+    if not confirm_dialog(stdscr, prompt + "?"):
+        return "Transfer cancelled before starting."
     prog = run_transfer(stdscr, title, total, len(files), work)
     result = prog.result
     if not result.cancelled and not result.failed:
@@ -1321,8 +1389,9 @@ def browser_screen(stdscr, project, remote):
     remote_pane = Pane("remote", project.remote_dir or "/", remote=remote)
     panes = {"local": local_pane, "remote": remote_pane}
     active = "local"
+    multi_select = False
     status = "Connected.  Press ? for help."
-    default_help = " Tab:switch g:path Space:sel p:push l:pull /:fuzzy s:sort r:refresh d:del m:mkdir R:rename ?:help b:back q:quit"
+    default_help = " Tab:switch g:path Space:sel M:multi a:all v:selected p:push l:pull /:fuzzy s:sort r:refresh d:del m:mkdir R:rename ?:help b:back q:quit"
 
     def draw_browser(help_text=None):
         stdscr.erase()
@@ -1332,7 +1401,8 @@ def browser_screen(stdscr, project, remote):
                         cp(5) | curses.A_BOLD)
             stdscr.refresh()
             return
-        draw_header(stdscr, project, status)
+        mode_status = "  MULTI-SELECT" if multi_select else ""
+        draw_header(stdscr, project, status + mode_status)
         half = max(20, w // 2)
         pane_h = h - 4
         draw_pane(stdscr, local_pane, 0, half, pane_h, active == "local")
@@ -1344,6 +1414,10 @@ def browser_screen(stdscr, project, remote):
         draw_browser()
         pane = panes[active]
         ch = stdscr.getch()
+        if ch == 27 and multi_select:
+            multi_select = False
+            status = "Multi-select mode off."
+            continue
         if ch in (ord('q'), 27):
             if confirm_dialog(stdscr, "Quit scp-select?"):
                 return "quit"
@@ -1373,7 +1447,9 @@ def browser_screen(stdscr, project, remote):
         elif ch in (10, curses.KEY_ENTER, curses.KEY_RIGHT):
             e = pane.current()
             if e:
-                if e.is_dir:
+                if multi_select and ch != curses.KEY_RIGHT:
+                    pane.toggle()
+                elif e.is_dir:
                     pane.path = e.path
                     pane.cursor = 0
                     pane.scroll = 0
@@ -1392,12 +1468,18 @@ def browser_screen(stdscr, project, remote):
             pane.toggle()
         elif ch == ord('g'):
             status = _edit_pane_path(stdscr, pane)
+        elif ch == ord('M'):
+            multi_select = not multi_select
+            status = "Multi-select mode on. Enter or Space toggles items." if multi_select else "Multi-select mode off."
         elif ch == ord('a'):
-            for e in pane.view:
-                if e.name != "..":
-                    pane.selected.add(e.path)
+            pane.select_all()
+            status = f"Selected all {len(pane.selected)} {pane.kind.upper()} item(s)."
         elif ch == ord('c'):
-            pane.selected.clear()
+            pane.clear_selection()
+            status = f"Cleared {pane.kind.upper()} selection."
+        elif ch in (ord('v'), ord('V')):
+            selected_items_screen(stdscr, pane)
+            status = f"{len(pane.selected)} {pane.kind.upper()} item(s) selected."
         elif ch == ord('r'):
             pane.load()
         elif ch == ord('s'):
@@ -1441,6 +1523,55 @@ def browser_screen(stdscr, project, remote):
             )
 
 
+def _remote_start_dir(remote, configured: str) -> str:
+    """Resolve empty, ~, and relative paths against the SSH account's home."""
+    configured = (configured or "").strip()
+    try:
+        home = remote.sftp.normalize(".")
+    except Exception:
+        home = "/"
+    if configured in ("", ".", "~", "~/"):
+        return home
+    if configured.startswith("~/"):
+        return posix_join(home, configured[2:])
+    if configured.startswith("/"):
+        return configured
+    return posix_join(home, configured)
+
+
+def open_project_screen(stdscr, project):
+    """Connect and open one project, returning browser_screen's action."""
+    remote = Remote(project)
+    pwd = None
+    connected = False
+    attempts = 0
+    while not connected and attempts < 3:
+        try:
+            remote.connect(password=pwd)
+            connected = True
+        except paramiko.BadHostKeyException as ex:
+            _message(stdscr, f"Host key changed for {ex.hostname}. Connection blocked.")
+            break
+        except (paramiko.AuthenticationException, paramiko.SSHException):
+            attempts += 1
+            if attempts >= 3:
+                _message(stdscr, "Authentication failed (3 attempts).")
+                break
+            pwd = password_prompt(stdscr)
+            if pwd is None:
+                break
+        except Exception as ex:
+            _message(stdscr, f"Connection failed: {ex}")
+            break
+    if not connected:
+        return None
+    project.remote_dir = _remote_start_dir(remote, project.remote_dir)
+    try:
+        return browser_screen(stdscr, project, remote)
+    finally:
+        remote.close()
+
+
 def main(stdscr):
     curses.curs_set(0)
     stdscr.keypad(True)
@@ -1452,39 +1583,23 @@ def main(stdscr):
         project = project_list_screen(stdscr, cfg)
         if project is None:
             break
-        remote = Remote(project)
-        pwd = None
-        connected = False
-        attempts = 0
-        while not connected and attempts < 3:
-            try:
-                remote.connect(password=pwd)
-                connected = True
-            except paramiko.BadHostKeyException as ex:
-                _message(stdscr, f"Host key changed for {ex.hostname}. Connection blocked.")
-                break
-            except (paramiko.AuthenticationException, paramiko.SSHException):
-                attempts += 1
-                if attempts >= 3:
-                    _message(stdscr, "Authentication failed (3 attempts).")
-                    break
-                pwd = password_prompt(stdscr)
-                if pwd is None:
-                    break
-            except Exception as ex:
-                _message(stdscr, f"Connection failed: {ex}")
-                break
-        if not connected:
-            continue
-        try:
-            result = browser_screen(stdscr, project, remote)
-        finally:
-            remote.close()
+        result = open_project_screen(stdscr, project)
         if result == "quit":
             break
 
 
+def quick_main(stdscr, project):
+    """Open a supplied project directly, bypassing the saved-project picker."""
+    curses.curs_set(0)
+    stdscr.keypad(True)
+    init_colors()
+    open_project_screen(stdscr, project)
+
+
 WRAPPER_DIR = Path.home() / ".local" / "bin"
+UPSTREAM = "https://github.com/Mahesh622/scp-copy"
+UPSTREAM_SCRIPT = "https://raw.githubusercontent.com/Mahesh622/scp-copy/main/scp_select.py"
+VERSION_LINE = re.compile(rb'^VERSION = "([0-9]+\.[0-9]+\.[0-9]+)"$', re.MULTILINE)
 
 
 def _wrapper_path(alias: str) -> Path:
@@ -1505,6 +1620,18 @@ def _write_wrapper(alias: str, script_path: str) -> Path:
     except OSError:
         pass
     return wp
+
+
+def _replace_file(path: Path, content: bytes, mode: int) -> None:
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(content)
+            os.fchmod(f.fileno(), mode)
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
 
 
 def validate_alias(alias: str) -> str:
@@ -1538,6 +1665,53 @@ def install_command(alias: str = "scp-select"):
     return wp, on_path
 
 
+def _offer_update(*, package: bool) -> bool:
+    """Return True when the update succeeds and the launcher should exit."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return False
+    try:
+        with urlopen(UPSTREAM_SCRIPT, timeout=2) as response:
+            source = response.read(1_000_001)
+        if len(source) > 1_000_000:
+            return False
+        match = VERSION_LINE.search(source)
+        if not match:
+            return False
+        latest = match[1].decode("ascii")
+        installed = tuple(map(int, VERSION.split(".")))
+        if tuple(map(int, latest.split("."))) <= installed:
+            return False
+        print(f"scp-select {latest} is available (installed: {VERSION}).")
+        print(f"What's new: {UPSTREAM}/blob/main/CHANGELOG.md")
+        if input("Update now? [y/N] ").strip().lower() not in ("y", "yes"):
+            return False
+    except (OSError, ValueError, HTTPException, EOFError, KeyboardInterrupt):
+        return False
+
+    script = Path(__file__).resolve()
+    try:
+        if (script.parent / ".git").exists():
+            subprocess.run(["git", "-C", str(script.parent), "pull", "--ff-only"], check=True)
+            updated = VERSION_LINE.search(script.read_bytes())
+            if not updated or tuple(map(int, updated[1].split(b"."))) <= installed:
+                raise ValueError("your configured Git upstream has no newer version")
+        elif package:
+            subprocess.run([
+                sys.executable, "-m", "pip", "install", "--upgrade",
+                f"{UPSTREAM}/archive/refs/heads/main.tar.gz",
+            ], check=True)
+        else:
+            compile(source, str(script), "exec")
+            if not source.startswith(b"#!/usr/bin/env python3\n"):
+                raise ValueError("unexpected scp-select download")
+            _replace_file(script, source, stat.S_IMODE(script.stat().st_mode))
+    except (OSError, ValueError, SyntaxError, subprocess.CalledProcessError, KeyboardInterrupt) as exc:
+        print(f"Could not update scp-select: {exc}", file=sys.stderr)
+        return False
+    print("Update complete. Run the launch command again to use the new version.")
+    return True
+
+
 def _print_path_hint():
     print(f"  NOTE: {WRAPPER_DIR} is not on your PATH.")
     print("  Add this line to your shell rc (~/.bashrc or ~/.zshrc) and open a new terminal:")
@@ -1557,11 +1731,43 @@ def build_parser():
                          help="set or change the launcher alias")
     actions.add_argument("--uninstall", action="store_true", help="remove the installed launcher")
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    parser.add_argument("--quick-host", metavar="HOST",
+                        help="open a temporary project directly for HOST")
+    parser.add_argument("--quick-name", default="ssm", help=argparse.SUPPRESS)
+    parser.add_argument("--quick-port", type=int, default=22, help=argparse.SUPPRESS)
+    parser.add_argument("--quick-local-dir", default=".", help=argparse.SUPPRESS)
+    parser.add_argument("--quick-remote-dir", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--quick-identity-file", default="", help=argparse.SUPPRESS)
+    parser.add_argument("--quick-no-agent", action="store_true", help=argparse.SUPPRESS)
     return parser
 
 
 def cli(argv=None):
     args = build_parser().parse_args(argv)
+    if args.quick_host:
+        project = Project(
+            name=args.quick_name,
+            host=args.quick_host,
+            port=args.quick_port,
+            local_dir=os.path.abspath(os.path.expanduser(args.quick_local_dir)),
+            remote_dir=args.quick_remote_dir,
+            identity_file=os.path.expanduser(args.quick_identity_file),
+            use_agent=not args.quick_no_agent,
+        )
+        configured_remote = project.remote_dir
+        # Quick sessions resolve relative/~ paths after connecting. The saved
+        # project form still requires an absolute remote directory.
+        project.remote_dir = ""
+        errors = validate_project(project)
+        project.remote_dir = configured_remote
+        if errors:
+            print("Invalid quick project: " + "  ".join(errors), file=sys.stderr)
+            return 2
+        try:
+            curses.wrapper(lambda stdscr: quick_main(stdscr, project))
+        except KeyboardInterrupt:
+            pass
+        return 0
     if args.list:
         cfg = load_config()
         if CONFIG_WARNING:
@@ -1611,6 +1817,8 @@ def cli(argv=None):
         save_config(cfg)
         return 0
 
+    if _offer_update(package=__spec__ is not None):
+        return 0
     try:
         curses.wrapper(main)
     except KeyboardInterrupt:
